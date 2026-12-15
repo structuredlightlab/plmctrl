@@ -1,36 +1,52 @@
 % Written by J. C. A. Rocha
-% Date: 8/Jun/2025
+% Date: 25/Jun/2025
 % Queries: jd964@exeter.ac.uk
-
+%
+% MATLAB counterpart of python_example_vis.ipynb / python_example_nir.ipynb.
 % Run this code section by section.
 
 clearvars;
 
-addpath('../');
-addpath('../bin/')
+addpath('../');      % plmctrl.h
+addpath('../bin/');  % plmctrl.dll
 
-MAX_FRAMES = 16;
+MAX_FRAMES = 120; % Max RGB frames stored in plmctrl's memory. Each frame holds 24 holograms -- limited by your RAM.
 
-% Set monitor size
-% PLM is N = 1358 by M = 800
-N = 1358;
-M = 800;
+% PLM model: '.67VIS', '.67NIRalpha' or '.67NIRgamma'.
+% The model sets the dimensions (VIS: 1358 x 800, NIR: 904 x 800) and, for NIR, the LUT variant.
+% Bitpacking dispatches VIS/NIR automatically, so the rest of this script is the same for all models.
+model = '.67VIS';
 
-% This is the offset to the PLM virtual monitor. (0, 0) is the top left corner of your main screen. 
-% The example below ( x0 = 2560, y0 = 0 ) is for the PLM monitor to be on the right of the main QHD screen.
+% Offset of the PLM virtual monitor. (0, 0) is the top-left corner of your main screen.
+% ( x0 = 2560, y0 = 0 ) puts the PLM monitor to the right of a QHD main screen.
 x0 = 2560;
 y0 = 0;
 
-plm = PLMController(MAX_FRAMES, N, M, x0, y0);
+dll_path = '../bin/plmctrl.dll';
 
-plm.Open(); % This opens USB comms with the PLM, after this command, you can call certain functions that changes a few PLM settings.
+plm = PLMController(model, dll_path, x0, y0, 'MAX_FRAMES', MAX_FRAMES);
 
-plm.SetWindowedMode(true); % Only for debug purposes -- Suggested if you're testing how this library work
+% Pull dimensions back from the controller
+N = plm.N;
+M = plm.M;
+fprintf('PLM dimensions: N=%d, M=%d, is_nir=%d, nir_variant=%s\n', N, M, plm.is_nir, plm.GetNIRVariant());
+
+%% Start the UI
+plm.SetWindowed(true);     % Debug only -- suggested while testing. Use false for real experiments.
+plm.ShowDebugPanel(true);  % Shows current frame, hologram, and PLM status. Highly recommended.
+
+% If you're using DisplayPort you must configure the PLM before starting the UI;
+% with HDMI you can do it either before or after.
+plm.StartUI();
+
+% plm.Open(); % Opens USB comms with the PLM. After this you can call functions that change PLM settings.
+
+%% Start reading from the screen in the configured mode. plm.Stop() to halt playback.
+plm.Play();
 
 %% Configure the PLM for HDMI
-% You should configure the PLM only once per boot. You should also run it
-% section by section. Some wait period is necessary between commands.
-
+% Configure the PLM only once per boot. Run these sections one by one, leaving a
+% short pause between commands. (plm.Configure(play_mode, connection_type) does all of it.)
 HDMI = 1;
 DisplayPort = 2;
 
@@ -38,176 +54,150 @@ PlayOnce = 0;
 Continuous = 1;
 
 play_mode = Continuous;
-connection_type = DisplayPort;
+connection_type = HDMI;
 
 %% Set source to Parallel RGB (0) and port width to 24 bits (1)
 plm.SetSource(0, 1);
-%% Set port swap to Port 0 and 1 to ABC -> ABC
+%% Set port swap for ports 0 and 1 to ABC -> ABC
 plm.SetPortSwap(0, 0);
 plm.SetPortSwap(1, 0);
 %% Set Pixel Mode. 1 for HDMI (Single Pixel), 2 for DisplayPort (Dual Pixel)
 plm.SetPixelMode(connection_type);
-%% Set Connection Type (This will lock the PLM to the source (video stream)) -- Wait ~3 sec after this
+%% Lock the PLM to the video stream -- wait ~3 s after this
 plm.SetConnectionType(connection_type);
-%% Set video pattern mode (This is the mode we use for reading from the video stream) -- Wait ~3 sec after this
+%% Set video pattern mode (used for reading the video stream) -- wait ~3 s after this
 plm.SetVideoPatternMode();
-%%  Update LUT with play mode and connection type
-plm.UpdateLUT(play_mode, connection_type)
+%% Update the bit lookup-table with the play mode and connection type
+plm.UpdateLUT(play_mode, connection_type);
 
-%% Start the UI
-% If you're using DisplayPort, you have to configure the PLM before
-% starting the UI, but if using HDMI, you can do it before.
-plm.StartUI();
+%% Replace the phase LUT of the active mode  [optional]
+% Shape depends on the mode: [1 17] VIS, [1 32] NIR gamma, [2 32] NIR alpha (row 1 odd, row 2 even columns).
+% Applies to holograms bitpacked from now on. plm.ResetLUTs() restores the built-in values.
+lut_shape = plm.LUTShape();
+fprintf('LUT shape: [%s]\n', num2str(lut_shape));
+default_lut = plm.GetLUT();
 
-plm.Play(); % PLM will start reading from the screen continuously (or once, depending on your play_mode)
-%% Modify the Look-Up Table (LUT)
-% By default, it is set to TI's LUT (Texas Instruments)
-% phase_levels = single([0, 0.0100, 0.0205, 0.0422, 0.0560, 0.0727, 0.1131, 0.1734, 0.3426, 0.3707, 0.4228, 0.4916, 0.5994, 0.6671, 0.7970, 0.9375, 1]);
-phase_levels = single([0.004, 0.017, 0.036, 0.058, 0.085, 0.117, 0.157, 0.217, 0.296, 0.4, 0.5, 0.605, 0.713, 0.82, 0.922, 0.981, 1]);
-% phase_levels = single(linspace(0,1,17)); % linear LUT
-plm.SetLookupTable(phase_levels);
+linear_lut = repmat(single(linspace(0, 1, lut_shape(2))), lut_shape(1), 1);
+plm.SetLUT(linear_lut);
 
-% Set phase_map
-% Define phase map
-phase_map = [
-    0 0 0 0;
-    1 0 0 0;
-    0 1 0 0;
-    1 1 0 0;
-    0 0 1 0;
-    1 0 1 0;
-    0 1 1 0;
-    1 1 1 0;
-    0 0 0 1;
-    1 0 0 1;
-    0 1 0 1;
-    1 1 0 1;
-    0 0 1 1;
-    1 0 1 1;
-    0 1 1 1;
-    1 1 1 1;
-];
+figure(2); clf;
+plot(default_lut.', 'o-'); hold on;
+plot(plm.GetLUT().', 's--'); hold off;
+xlabel('phase level'); ylabel('normalised phase');
+legend('default', 'linear');
 
-order = [12, 8, 4, 14, 0, 6, 10, 2, 13, 5, 9, 1, 15, 7, 11, 3] + 1;
-phase_map = phase_map(order,:);
+%% Bitpack and insert a single frame (quadrant phase)
+% MATLAB phase convention is (N, M, numHolograms) -- column-major, matching the
+% (numHolograms, M, N) row-major layout used by the Python examples.
+phase = zeros(N, M, 24, 'single');
+phase(1:N/2,     1:M/2,     :) = 0.0;
+phase(N/2+1:end, 1:M/2,     :) = 0.2;
+phase(1:N/2,     M/2+1:end, :) = 0.3;
+phase(N/2+1:end, M/2+1:end, :) = 0.9;
 
-plm.SetPhaseMap(phase_map);
-%% Simple test: Inserts a random hologram into the sequence
+figure(3); imagesc(phase(:,:,1).'); axis image; colorbar;
 
-phaseTest = zeros(N, M, 24,'single');
-phaseTest(1:N/4,1:M/4, :) = 0;
-phaseTest(N/4 + 1: end, 1:M/4, :) = 0.4*rand();
-phaseTest(1:N/4, M/4+1:end, :) = 0.2*rand();
-phaseTest(N/4+1:end, M/4+1:end, :) = 0.6*rand();
-
-frame = plm.BitpackHologramsGPU(phaseTest);
+frame = plm.BitpackHologramsGPU(phase);
 offset = 0;
-format = 1; % 0 = RGB frame, 1 = RGBA frame. BitpackHologramsGPU outputs an RGBA frame.
+format = 1; % 0 = RGB, 1 = RGBA. BitpackHologramsGPU outputs an RGBA frame.
 plm.InsertFrames(frame, offset, format);
 plm.SetFrame(offset);
 
-
-%% Generate multiple holograms and send them to plmctrl (Fastest way)
-% Here we use pointers to avoid unnecessary allocations. 
-
-[x, y] = meshgrid(linspace(-1,1,M), linspace(-M/N,M/N,N));
-wedge = @(alpha, beta) alpha*x + beta*y;
-
+%% Bitpack and insert one frame at a time (phase ramps, GPU, fastest)
+% BitpackAndInsertGPU bitpacks on the GPU and writes straight into the PLM buffer.
 numHolograms = 24;
-phase = zeros(N, M, numHolograms, 'single');
-frame_set = zeros(4*2*N, 2*M, MAX_FRAMES, 'uint8');
-frame = zeros(4*2*N, 2*M, 'uint8');
+
+for i = 0:MAX_FRAMES-1
+    a = linspace(0, i * 2 + 1, N)';     % ramp along N
+    b = linspace(0, 0,         M);      % flat along M
+    ph = mod(a + b, 1);                 % (N, M)
+    phase = repmat(single(ph), 1, 1, numHolograms);
+
+    plm.BitpackAndInsertGPU(phase, i);
+end
+
+%% Bitpack every frame first, then insert them all at once (user-provided pointers)
+numHolograms = 24;
+frame_set = zeros([plm.FrameShape(), MAX_FRAMES], 'uint8');
+framePtr = libpointer('uint8Ptr', zeros(plm.FrameShape(), 'uint8'));
 
 for j = 1:MAX_FRAMES
-    fprintf("MATLAB: Generating bitpacked hologram #%d\n",j);
-    for i = 1:numHolograms
-        alpha = 2*(rand() - 0.5);
-        beta = 2*(rand() - 0.5);
-        phase(:,:,i) = mod(wedge(alpha, beta), 1);
-    end
-    
+    a = linspace(0, 0,         N)';
+    b = linspace(0, j * 2 + 1, M);
+    ph = mod(a + b, 1);
+    phase = repmat(single(ph), 1, 1, numHolograms);
+
     phasePtr = libpointer('singlePtr', phase);
-    framePtr = libpointer('uint8Ptr', frame);
     plm.BitpackHologramsGPUPtr(phasePtr, framePtr, numHolograms);
     frame_set(:,:,j) = framePtr.Value;
-
 end
 
-% Uploads a bunch of frames to the PLM memory starting at index 0 (=offset)
+% Upload all frames to the PLM memory starting at index 0 (= offset)
 offset = 0;
 format = 1; % 1 = RGBA, 0 = RGB
-
 plm.InsertFrames(frame_set, offset, format);
 plm.SetFrame(offset);
 
+%% Bitpack holograms smaller than the PLM (not insertable, e.g. for inspection)
+% Size the output buffer from the hologram's (N, M), not the PLM's, and pass N/M explicitly.
+numHolograms = 24;
+N_h = 400;
+M_h = 400;
+small_frames = zeros([plm.FrameShapeFor(N_h, M_h), 10], 'uint8');
+framePtr = libpointer('uint8Ptr', zeros(plm.FrameShapeFor(N_h, M_h), 'uint8'));
 
-%% Generate multiple holograms and send them to plmctrl (Slow way)
-[x, y] = meshgrid(linspace(-1,1,M), linspace(-M/N,M/N,N));
+for j = 1:10
+    a = linspace(0, 0,         N_h)';
+    b = linspace(0, j * 2 + 1, M_h);
+    ph = mod(a + b, 1);
+    phasePtr = libpointer('singlePtr', repmat(single(ph), 1, 1, numHolograms));
+
+    plm.BitpackHologramsGPUPtr(phasePtr, framePtr, numHolograms, false, N_h, M_h);
+    small_frames(:,:,j) = framePtr.Value;
+end
+
+%% Multiple holograms with random wedge (blazed grating) phases
+[x, y] = ndgrid(linspace(-1, 1, N), linspace(-M/N, M/N, M)); % x, y are (N, M)
 wedge = @(alpha, beta) alpha*x + beta*y;
 
 numHolograms = 24;
 phase = zeros(N, M, numHolograms, 'single');
-frame_set = zeros(4*2*N, 2*M, MAX_FRAMES, 'uint8');
 
-for j = 1:MAX_FRAMES
-    fprintf("MATLAB: Generating bitpacked hologram #%d\n",j);
+for j = 0:MAX_FRAMES-1
+    fprintf("MATLAB: Generating bitpacked hologram #%d\n", j + 1);
     for i = 1:numHolograms
-        alpha = 2*(rand() - 0.5);
-        beta = 2*(rand() - 0.5);
-        phase(:,:,i) = mod(wedge(alpha, beta), 1);
+        alpha = 50.0 * (rand() - 0.5);
+        beta  = 50.0 * (rand() - 0.5);
+        phase(:,:,i) = mod(wedge(alpha, beta), 2*pi) / (2*pi);
     end
-    frame = plm.BitpackHologramsGPU(phase);
-    frame_set(:,:,j) = frame;
 
+    plm.BitpackAndInsertGPU(phase, j);
 end
 
-% Uploads a bunch of frames to the PLM memory starting at index 0 (=offset)
-offset = 0;
-format = 1; % 1 = RGBA, 0 = RGB
-
-plm.InsertFrames(frame_set, offset, format);
-plm.SetFrame(offset);
-
-%% Creating and playing a sequence
-sequence = (0:MAX_FRAMES-1);
+%% Display the inserted frames as a looping sequence
+sequence = 0:MAX_FRAMES-1;
 plm.SetFrameSequence(sequence);
 plm.StartSequence(MAX_FRAMES);
 
-
-%% PLM LUT hologram
-% By default, it is set to TI's LUT (Texas Instruments)
-phase_levels = single([0, 0.0100, 0.0205, 0.0422, 0.0560, 0.0727, 0.1131, 0.1734, 0.3426, 0.3707, 0.4228, 0.4916, 0.5994, 0.6671, 0.7970, 0.9375, 1]);
-plm.SetLookupTable(phase_levels);
-
-numHolograms = 16;
-phase = zeros(N, M, numHolograms);
-for i = 1:numHolograms
-    phase(1:N/2,:, i) = phase_levels(i);
-end
-
-frame = plm.BitpackHologramsGPU(phase);
-
-offset = 0;
-format = 1; % RGBA
-plm.InsertFrames(frame, offset, format);
-plm.SetFrame(0);
-
-
-
-%% Visualize the hologram. 
-% This MATLAB figure and the second screen should match or I've done something wrong
-% Assemble the RGB matrix from the hologram matrix
+%% Visualize a bitpacked frame
+% This MATLAB figure and the second screen should match (otherwise something is wrong).
+% Reassemble the RGB image from the RGBA frame (W, H) -> (H, W/4, 3).
 A = frame';
-RGB = zeros(2*M, 2*N, 3);
-RGB(:,:,1) = A(:,1:4:end);
-RGB(:,:,2) = A(:,2:4:end);
-RGB(:,:,3) = A(:,3:4:end);
+RGB = zeros(size(A, 1), size(A, 2)/4, 3);
+RGB(:,:,1) = A(:, 1:4:end);
+RGB(:,:,2) = A(:, 2:4:end);
+RGB(:,:,3) = A(:, 3:4:end);
 
-% Display the hologram
 figure(1);
 imshow(RGB/255);
 set(gca, 'Position', [0.1, 0.1, 0.8, 0.8])
 
+%% NIR PLM notes
+% For a 0.67" NIR PLM set model = '.67NIRalpha' or '.67NIRgamma' at the top.
+%   - plm.SetNIRVariant('alpha' | 'gamma') switches the LUT variant at runtime.
+%   - The NIR phase map is 32 x 6: plm.SetPhaseMapNIR(...) instead of plm.SetPhaseMap(...).
+%   - The NIR bitpacked frame is 4*(3N+4) x 2M; the VIS frame is 4*2N x 2M (see plm.FrameShape()).
+% Everything else (phase generation, bitpacking, insertion, sequencing) is identical.
 
-%% Close the UI and Unload the library from MATLAB's memory 
+%% Close the UI and unload the library from MATLAB's memory
 plm.Cleanup();
