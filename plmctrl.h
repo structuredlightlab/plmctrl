@@ -90,6 +90,11 @@ extern "C" {
 		int num_holograms);
 	PLM_API bool SetPhaseMapNIR(int* new_phase_map);
 	PLM_API bool SetNIRVariant(int variant);
+	// Phase LUT of the active PLM type/variant, normalised to [0,1]. `length` must be
+	// 17 (VIS), 32 (NIR gamma) or 64 (NIR alpha: odd columns, then even). Applies on the next bitpack.
+	PLM_API bool SetLookupTable(const float* lut, int length);
+	PLM_API bool GetLookupTable(float* out, int length);
+	PLM_API void ResetLookupTables();
 	// Returns 0 for VIS, 1 for NIR. Reflects the type inferred by SetPLMWindowPos
 	// (N=1358 → VIS, N=904 → NIR) or the most recent SetPhaseMap*/SetNIRVariant/Bitpack* call.
 	PLM_API int GetPLMType();

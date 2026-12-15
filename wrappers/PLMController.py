@@ -70,6 +70,13 @@ class PLMController:
         self.lib.SetNIRVariant.restype = ctypes.c_bool
         self.lib.GetPLMType.argtypes = []
         self.lib.GetPLMType.restype = ctypes.c_int
+        float_p = ctypes.POINTER(ctypes.c_float)
+        self.lib.SetLookupTable.argtypes = [float_p, ctypes.c_int]
+        self.lib.SetLookupTable.restype = ctypes.c_bool
+        self.lib.GetLookupTable.argtypes = [float_p, ctypes.c_int]
+        self.lib.GetLookupTable.restype = ctypes.c_bool
+        self.lib.ResetLookupTables.argtypes = []
+        self.lib.ResetLookupTables.restype = None
         self.lib.BitpackHolograms.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_uint8),
                                               ctypes.c_int, ctypes.c_int, ctypes.c_int]
         self.lib.BitpackHologramsNIR.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_uint8),
@@ -128,8 +135,41 @@ class PLMController:
     def frame_shape(self):
         """uint8 RGBA frame shape (height, width) for the current PLM type.
         NIR: (2M, 4*(3N+4)); VIS: (2M, 4*2N)."""
-        active_w = (3 * self.N + 4) if self.is_nir else (2 * self.N)
-        return (2 * self.M, 4 * active_w)
+        return self.frame_shape_for(self.N, self.M)
+
+    def frame_shape_for(self, N, M):
+        """uint8 RGBA frame shape (height, width) for holograms of size (N, M).
+
+        Bitpacking is not restricted to the PLM's own dimensions, so an output
+        buffer must be sized from the phase array's (N, M), not from self.N/self.M.
+        Only panel-sized frames can be inserted into the display sequence."""
+        active_w = (3 * N + 4) if self.is_nir else (2 * N)
+        return (2 * M, 4 * active_w)
+
+    def _phase_dims(self, phase, same_phase):
+        """(N, M, num_patterns) read off a phase array: (M, N) if same_phase
+        else (num_patterns, M, N). The DLL is told these, and reads exactly
+        N*M*num_patterns floats -- passing self.N/self.M for a differently
+        shaped array reads out of bounds."""
+        if same_phase:
+            if phase.ndim != 2:
+                raise ValueError("with same_phase=True, phase must be a 2D (M, N) array")
+            M, N = phase.shape
+            num_patterns = 24
+        else:
+            if phase.ndim != 3:
+                raise ValueError("phase must be a 3D (num_patterns, M, N) array of float32")
+            num_patterns, M, N = phase.shape
+        if num_patterns > 24:
+            raise ValueError(f"at most 24 holograms per frame, got {num_patterns}")
+        # The DLL's phase buffer and hologram texture are allocated once, at
+        # start_ui, from the PLM dimensions -- smaller is fine, larger overruns them.
+        if N > self.N or M > self.M:
+            raise ValueError(
+                f"phase is (M, N) = ({M}, {N}); the DLL's GPU buffers are allocated "
+                f"for ({self.M}, {self.N}) at start_ui and cannot take more"
+            )
+        return N, M, num_patterns
 
     def open(self):
         """Open the PLM connection."""
@@ -202,6 +242,35 @@ class PLMController:
         self.nir_variant_name = 'gamma' if variant_id == self.NIR_GAMMA else 'alpha'
         return bool(res)
 
+    @property
+    def lut_shape(self):
+        """LUT shape for the active mode: (17,) VIS, (32,) NIR gamma, (2, 32) NIR alpha (odd, even)."""
+        if not self.is_nir:
+            return (17,)
+        return (32,) if self.nir_variant == self.NIR_GAMMA else (2, 32)
+
+    def set_lut(self, lut):
+        """Set the phase LUT of the active mode, normalised to [0, 1]. See lut_shape."""
+        arr = np.ascontiguousarray(lut, dtype=np.float32).ravel()
+        size = int(np.prod(self.lut_shape))
+        if arr.size != size:
+            raise ValueError(f"lut must have shape {self.lut_shape} ({size} values), got {arr.size}")
+        if not np.all(np.isfinite(arr)) or arr.min() < 0.0 or arr.max() > 1.0:
+            raise ValueError("lut values must be finite and within [0, 1]")
+        if not self.lib.SetLookupTable(arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), size):
+            raise RuntimeError("SetLookupTable failed")
+
+    def get_lut(self):
+        """Return the phase LUT of the active mode, shaped as lut_shape."""
+        out = np.empty(self.lut_shape, dtype=np.float32)
+        if not self.lib.GetLookupTable(out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), out.size):
+            raise RuntimeError("GetLookupTable failed")
+        return out
+
+    def reset_luts(self):
+        """Restore all phase LUTs to the built-in defaults."""
+        self.lib.ResetLookupTables()
+
     def insert_frames(self, frames, offset, format):
         """
         Insert RGB bitpacked hologram frames into the plmctrl's sequence.
@@ -228,6 +297,20 @@ class PLMController:
         if not isinstance(format, int):
             raise ValueError("format must be an integer")
 
+        # InsertPLMFrame takes no size: it reads num_frames * channels *
+        # active_w * 2M bytes, from the DLL's own (N, M). Anything else is read
+        # out of bounds -- silently when close in size, as an access violation
+        # when not.
+        channels = 4 if format == 1 else 3
+        expected = int(channels * np.prod(self.frame_shape) // 4)
+        if frames[0].nbytes != expected:
+            raise ValueError(
+                f"frame is {frames[0].nbytes} bytes; inserting into this PLM "
+                f"(N={self.N}, M={self.M}) needs {expected} bytes per frame. "
+                f"Bitpack at (N, M) = ({self.N}, {self.M})."
+            )
+
+        frames = np.ascontiguousarray(frames)  # must outlive the pointer below
         frames_ptr = frames.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
         num_frames = frames.shape[0]
 
@@ -308,14 +391,15 @@ class PLMController:
         # Tolerate small fp drift from upstream normalization (e.g. mod(x, 2*pi)/(2*pi))
         phase = np.clip(phase, 0.0, 1.0)
 
-        num_patterns = phase.shape[0]
-        frame = np.zeros(self.frame_shape, dtype=np.uint8)
+        N, M, num_patterns = self._phase_dims(phase, same_phase=False)
+        phase = np.ascontiguousarray(phase)
+        frame = np.zeros(self.frame_shape_for(N, M), dtype=np.uint8)
 
         phase_ptr = phase.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         frame_ptr = frame.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
         fn = self.lib.BitpackHologramsNIR if self.is_nir else self.lib.BitpackHolograms
-        fn(phase_ptr, frame_ptr, self.N, self.M, num_patterns)
+        fn(phase_ptr, frame_ptr, N, M, num_patterns)
         return frame
 
     def bitpack_holograms_gpu(self, phase, same_phase=False):
@@ -328,26 +412,25 @@ class PLMController:
         # Tolerate small fp drift from upstream normalization (e.g. mod(x, 2*pi)/(2*pi))
         phase = np.clip(phase, 0.0, 1.0)
 
-        if same_phase:
-            if phase.ndim != 2:
-                raise ValueError("with same_phase=True, phase must be a 2D (M, N) array")
-            num_patterns = 24
-        else:
-            if phase.ndim != 3:
-                raise ValueError("phase must be a 3D numpy array of float32")
-            num_patterns = phase.shape[0]
-
-        frame = np.zeros(self.frame_shape, dtype=np.uint8)
+        N, M, num_patterns = self._phase_dims(phase, same_phase)
+        phase = np.ascontiguousarray(phase)
+        frame = np.zeros(self.frame_shape_for(N, M), dtype=np.uint8)
 
         phase_ptr = phase.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         frame_ptr = frame.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
         fn = self.lib.BitpackHologramsNIRGPU if self.is_nir else self.lib.BitpackHologramsGPU
-        fn(phase_ptr, frame_ptr, self.N, self.M, num_patterns, same_phase)
+        fn(phase_ptr, frame_ptr, N, M, num_patterns, same_phase)
         return frame
 
-    def bitpack_holograms_gpu_ptr(self, phase_ptr, frame_ptr, num_patterns, same_phase=False):
-        """Create and bit-pack holograms on the GPU using user-provided pointers. Dispatches VIS/NIR by self.is_nir."""
+    def bitpack_holograms_gpu_ptr(self, phase_ptr, frame_ptr, num_patterns, same_phase=False,
+                                  N=None, M=None):
+        """Create and bit-pack holograms on the GPU using user-provided pointers. Dispatches VIS/NIR by self.is_nir.
+
+        N/M default to the PLM dimensions and MUST be passed when the buffers
+        behind the pointers are sized for anything else: the DLL reads
+        N*M*num_patterns floats and writes prod(frame_shape_for(N, M)) bytes,
+        and pointers carry no size for it (or this wrapper) to check against."""
         if not isinstance(phase_ptr, ctypes.POINTER(ctypes.c_float)):
             raise ValueError("phase_ptr must be a pointer to a float32 array")
         if not isinstance(frame_ptr, ctypes.POINTER(ctypes.c_uint8)):
@@ -355,8 +438,16 @@ class PLMController:
         if not isinstance(num_patterns, int) or num_patterns <= 0:
             raise ValueError("num_patterns must be a positive integer")
 
+        N = self.N if N is None else N
+        M = self.M if M is None else M
+        if N > self.N or M > self.M:
+            raise ValueError(
+                f"(N, M) = ({N}, {M}) exceeds the GPU buffers the DLL allocated "
+                f"for ({self.N}, {self.M}) at start_ui"
+            )
+
         fn = self.lib.BitpackHologramsNIRGPU if self.is_nir else self.lib.BitpackHologramsGPU
-        return fn(phase_ptr, frame_ptr, self.N, self.M, num_patterns, same_phase)
+        return fn(phase_ptr, frame_ptr, N, M, num_patterns, same_phase)
 
     def bitpack_and_insert_gpu(self, phase, offset, same_phase=False):
         """Bitpack on GPU and insert directly into the PLM frame buffer at `offset`. Dispatches VIS/NIR by self.is_nir."""
@@ -367,19 +458,20 @@ class PLMController:
         if not isinstance(offset, int) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
 
-        if same_phase:
-            if phase.ndim != 2:
-                raise ValueError("with same_phase=True, phase must be a 2D (M, N) array")
-            num_patterns = 24
-        else:
-            if phase.ndim != 3:
-                raise ValueError("phase must be a 3D numpy array of float32")
-            num_patterns = phase.shape[0]
+        N, M, num_patterns = self._phase_dims(phase, same_phase)
+        if (N, M) != (self.N, self.M):
+            # The frame is read back as a dense (N, M) raster, but the sequence
+            # buffer and the display expect the panel-sized layout.
+            raise ValueError(
+                f"phase is (M, N) = ({M}, {N}); inserting needs the PLM dimensions "
+                f"({self.M}, {self.N}). Use bitpack_holograms_gpu to bitpack smaller."
+            )
+        phase = np.ascontiguousarray(phase)
 
         phase_ptr = phase.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
         fn = self.lib.BitpackAndInsertNIRGPU if self.is_nir else self.lib.BitpackAndInsertGPU
-        return fn(phase_ptr, self.N, self.M, num_patterns, offset, same_phase)
+        return fn(phase_ptr, N, M, num_patterns, offset, same_phase)
 
     # New methods for configuration
     def set_source(self, source, port_width):

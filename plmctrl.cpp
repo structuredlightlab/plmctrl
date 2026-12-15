@@ -38,6 +38,7 @@
 #include "imgui/imgui.h"
 #include "imgui/imgui_impl_win32.h"
 #include "imgui/imgui_impl_dx11.h"
+#include "imgui/implot.h"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <tchar.h>
@@ -194,18 +195,18 @@ std::vector<float> phase_set;
 
 std::mutex dx_mutex;
 
-const float vis_phases[17] = { 0, 0.0100, 0.0205, 0.0422, 0.0560, 0.0727, 0.1131, 0.1734, 0.3426, 0.3707, 0.4228, 0.4916, 0.5994, 0.6671, 0.7970, 0.9375, 1.0 };
+const float vis_phases_default[17] = { 0, 0.0100, 0.0205, 0.0422, 0.0560, 0.0727, 0.1131, 0.1734, 0.3426, 0.3707, 0.4228, 0.4916, 0.5994, 0.6671, 0.7970, 0.9375, 1.0 };
 
 // Empirical phase levels for NIR PLM (typical values, normalised to [0,1])
 // Odd columns (1-indexed):  phase states 1-32 → indices 0-31
-const float nir_phases_odd[32] = {
+const float nir_phases_odd_default[32] = {
 	0.0000f, 0.0127f, 0.0293f, 0.0662f, 0.0522f, 0.0675f, 0.0854f, 0.1261f,
 	0.1427f, 0.1834f, 0.2166f, 0.2803f, 0.2561f, 0.2968f, 0.3299f, 0.3962f,
 	0.3771f, 0.4102f, 0.4510f, 0.5108f, 0.4930f, 0.5261f, 0.5682f, 0.6306f,
 	0.6127f, 0.6675f, 0.7338f, 0.8229f, 0.7847f, 0.8369f, 0.9045f, 1.0000f
 };
 // Even columns (1-indexed): phase states 1-32 → indices 0-31
-const float nir_phases_even[32] = {
+const float nir_phases_even_default[32] = {
 	0.0064f, 0.0153f, 0.0280f, 0.0599f, 0.0611f, 0.0726f, 0.0866f, 0.1223f,
 	0.1414f, 0.1771f, 0.2076f, 0.2675f, 0.2573f, 0.2930f, 0.3236f, 0.3847f,
 	0.3911f, 0.4178f, 0.4586f, 0.5121f, 0.5134f, 0.5414f, 0.5809f, 0.6357f,
@@ -213,12 +214,20 @@ const float nir_phases_even[32] = {
 };
 
 // NIR Gamma phase levels: one LUT shared by odd/even columns.
-const float nir_phases_gamma[32] = {
+const float nir_phases_gamma_default[32] = {
 	0.0000f, 0.0161f, 0.0337f, 0.0718f, 0.0528f, 0.0718f, 0.0909f, 0.1334f,
 	0.1452f, 0.1877f, 0.2243f, 0.2947f, 0.2595f, 0.3050f, 0.3416f, 0.4120f,
 	0.3959f, 0.4311f, 0.4765f, 0.5411f, 0.5205f, 0.5572f, 0.6041f, 0.6701f,
 	0.6276f, 0.6833f, 0.7522f, 0.8402f, 0.7991f, 0.8519f, 0.9223f, 1.0000f
 };
+
+// Working LUTs, editable through SetLookupTable
+float vis_phases[17];
+float nir_phases_odd[32];
+float nir_phases_even[32];
+float nir_phases_gamma[32];
+
+static bool lut_init = [] { ResetLookupTables(); return true; }();
 
 inline const float* ActiveNIRPhasesOdd() {
 	return (nir_variant == NIR_GAMMA) ? nir_phases_gamma : nir_phases_odd;
@@ -920,6 +929,7 @@ int UI(){
 	// Setup Dear ImGui context
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
+	ImPlot::CreateContext();
 	ImGuiIO& io = ImGui::GetIO(); (void)io;
 	if (show_debug_window){
 		io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;  // Enable Multi-Viewport / Platform Windows
@@ -1166,6 +1176,7 @@ int UI(){
 	// Cleanup
 	ImGui_ImplDX11_Shutdown();
 	ImGui_ImplWin32_Shutdown();
+	ImPlot::DestroyContext();
 	ImGui::DestroyContext();
 
 	CleanupDeviceD3D();
@@ -1271,11 +1282,52 @@ bool SetPhaseMap(int* new_phase_map) {
 	return true;
 }
 
-//void SetLookupTable(float* lut) {
-//	for (int i = 0; i < 17; i++) {
-//		phases[i] = lut[i];
-//	}
-//}
+static bool ValidLUT(const float* lut, int length) {
+	if (!lut) return false;
+	for (int i = 0; i < length; i++) {
+		if (!std::isfinite(lut[i]) || lut[i] < 0.0f || lut[i] > 1.0f) return false;
+	}
+	return true;
+}
+
+// Expected LUT length for the active mode: VIS 17, NIR gamma 32, NIR alpha 64 (odd then even)
+static int ActiveLUTLength() {
+	if (!IsNIRMode()) return 17;
+	return (nir_variant == NIR_GAMMA) ? 32 : 64;
+}
+
+bool SetLookupTable(const float* lut, int length) {
+	if (length != ActiveLUTLength() || !ValidLUT(lut, length)) return false;
+	if (!IsNIRMode()) {
+		memcpy(vis_phases, lut, sizeof(vis_phases));
+	} else if (nir_variant == NIR_GAMMA) {
+		memcpy(nir_phases_gamma, lut, sizeof(nir_phases_gamma));
+	} else {
+		memcpy(nir_phases_odd, lut, sizeof(nir_phases_odd));
+		memcpy(nir_phases_even, lut + 32, sizeof(nir_phases_even));
+	}
+	return true;
+}
+
+bool GetLookupTable(float* out, int length) {
+	if (!out || length != ActiveLUTLength()) return false;
+	if (!IsNIRMode()) {
+		memcpy(out, vis_phases, sizeof(vis_phases));
+	} else if (nir_variant == NIR_GAMMA) {
+		memcpy(out, nir_phases_gamma, sizeof(nir_phases_gamma));
+	} else {
+		memcpy(out, nir_phases_odd, sizeof(nir_phases_odd));
+		memcpy(out + 32, nir_phases_even, sizeof(nir_phases_even));
+	}
+	return true;
+}
+
+void ResetLookupTables() {
+	memcpy(vis_phases, vis_phases_default, sizeof(vis_phases));
+	memcpy(nir_phases_odd, nir_phases_odd_default, sizeof(nir_phases_odd));
+	memcpy(nir_phases_even, nir_phases_even_default, sizeof(nir_phases_even));
+	memcpy(nir_phases_gamma, nir_phases_gamma_default, sizeof(nir_phases_gamma));
+}
 
 int GetPLMType() {
 	return (int)plm_type;
@@ -1808,13 +1860,13 @@ bool CreateDeviceD3D(HWND hWnd)
 	// // Minimise present latency: cap the driver's render-ahead queue to a single
 	// // frame so the frame we build is the one scanned out at the next vblank,
 	// // instead of sitting behind 1-2 already-queued frames (~2 frame delay).
-	// {
-	// 	IDXGIDevice1* dxgiDevice = nullptr;
-	// 	if (SUCCEEDED(g_pd3dDevice->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgiDevice)) && dxgiDevice) {
-	// 		dxgiDevice->SetMaximumFrameLatency(1);
-	// 		dxgiDevice->Release();
-	// 	}
-	// }
+	 {
+	 	IDXGIDevice1* dxgiDevice = nullptr;
+	 	if (SUCCEEDED(g_pd3dDevice->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgiDevice)) && dxgiDevice) {
+	 		dxgiDevice->SetMaximumFrameLatency(1);
+	 		dxgiDevice->Release();
+	 	}
+	 }
 
 	CreateRenderTarget();
 
@@ -2217,6 +2269,27 @@ void DebugWindow(
 				};
 				ImGui::TreePop();
 			};
+
+			// Phase LUT
+			if (ImGui::TreeNode("Phase LUT")) {
+				const int n = IsNIRMode() ? 32 : 17;
+				if (ImPlot::BeginPlot(IsNIRMode() ? "##lut_nir" : "##lut_vis", ImVec2(-1, 200))) {
+					ImPlot::SetupAxes("level", "phase", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+					ImPlot::SetupAxesLimits(0, n - 1, 0, 1, ImPlotCond_Once);
+					ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 3);
+					if (!IsNIRMode()) {
+						ImPlot::PlotLine("VIS", vis_phases, n);
+					} else if (nir_variant == NIR_GAMMA) {
+						ImPlot::PlotLine("gamma", ActiveNIRPhasesOdd(), n);
+					} else {
+						ImPlot::PlotLine("odd", ActiveNIRPhasesOdd(), n);
+						ImPlot::SetNextMarkerStyle(ImPlotMarker_Square, 3);
+						ImPlot::PlotLine("even", ActiveNIRPhasesEven(), n);
+					}
+					ImPlot::EndPlot();
+				}
+				ImGui::TreePop();
+			}
 
 			// ── Frame Preview ──────────────────────────────────────────────
 			ImGui::SeparatorText("Frame Preview");
