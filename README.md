@@ -44,7 +44,7 @@ If you have used ```plmctrl``` in a scientific publication, we would appreciate 
 The Texas Instruments Phase-only Light Modulator is a MEMS-based Spatial Light Modulator. It's an array of µ-mirrors that electrostatically piston vertically and can change the phase of the reflected light on a pixel-by-pixel basis. 
 There are three TI PLM models out there, with diagonal screen sizes of 0.47", 0.67", and 0.98". Here we are providing supporting code for the 0.67" PLM Evaluation Module (EVM).
 
-The PLM builds on top of existing DLP technology, and the 0.67" PLM (DLP6750 EVM) is driven by TI's [DLP670S](https://www.ti.com/product/DLP670S) board and contains an array of 1358 x 800 / 904 x 800 µ-mirrors that pistons at 16 different heights. The PLM can reconfigure the heights of all mirrors at rates up to 1440 Hz.
+The PLM builds on top of existing DLP technology, and the 0.67" PLM (DLP6750 EVM) is driven by TI's [DLP670S](https://www.ti.com/product/DLP670S) board and contains an array of 1358 x 800 / 904 x 800 µ-mirrors that pistons at 16 (VIS) / 32 (NIR) different heights. The PLM can reconfigure the heights of all mirrors at rates up to 1440 Hz.
 While DLP670S has some internal flash memory to store and display a few holograms, it's usually not enough for a whole optics experiment, so, the main way of using this PLM is through a video interface. Here, we provide code for using the PLM through its video interface. We provide functions for creating the holograms, bitpacking 24 holograms into a single frame, displaying that frame to the PLM screen, and changing that frame without frame-drops to ensure maximum hologram-rate.
 
 The PLM offers two mode of connections, HDMI and DisplayPort. Connected through the HDMI, the PLM can display different holograms at a rate of 720 Hz, and, through the DisplayPort 1440 Hz. It is reported that storing patterns in the DLP670S's internal flash memory can acheive hologram rates up to 5.76 kHz, but this operation mode is not documented.
@@ -52,13 +52,11 @@ The PLM offers two mode of connections, HDMI and DisplayPort. Connected through 
 How does the code look? In MATLAB, operation is
 ```MATLAB
 MAX_FRAMES = 64; % Each contains 24 holograms
-% VIS PLM
-N = 1358; 
-M = 800;
+x0 = 1920; y0 = 0; % Where your PLM virtual monitor is relative to your main monitor
 
-x0 = 1920; y0 = 0; (Indicates where your PLM virtual monitor is relative to your main monitor)
-% Create a PLMController instance
-plm = PLMController(MAX_FRAMES, N, M, x0, y0);
+% Create a PLMController instance. Model: '.67VIS', '.67NIRalpha' or '.67NIRgamma'
+plm = PLMController('.67VIS', 'plmctrl.dll', x0, y0, 'MAX_FRAMES', MAX_FRAMES);
+N = plm.N; M = plm.M; % 1358 x 800 (VIS) or 904 x 800 (NIR)
 
 % This will open USB comms with the PLM so we can control some of its settings.
 plm.Open(); 
@@ -94,12 +92,12 @@ plm.Play(); % to stop: plm.Stop();
 Inserting some frames/holograms.
 ```MATLAB
 % ---- Stuff ---- 
-[x, y] = meshgrid(linspace(-1,1,M), linspace(-M/N,M/N,N));
+[x, y] = ndgrid(linspace(-1,1,N), linspace(-M/N,M/N,M)); % (N, M)
 wedge = @(alpha, beta) alpha*x + beta*y;
 
 % ---- Generates 24 normalized phase profiles ----
 numHolograms = 24;
-phase = zeros(N, M, numHolograms); 
+phase = zeros(N, M, numHolograms, 'single');
 for i = 1:numHolograms
     alpha = 10*(rand()-0.5);
     beta = 10*(rand()-0.5);
@@ -115,8 +113,8 @@ format = 1; % RGBA = 1, RGB = 0
 plm.InsertFrames(frame, offset, format);
 
 % If you need to set a sequence or start it, you can do so:
-plm.SetHologramSequence(0:MAX_FRAMES-1);  % Set to display the bitpacked holograms in a sequence
-plm.StartSequence(MAX_FRAMES);  % Display MAX_HOLOGRAMS hologram in a sequence following the sequence order
+plm.SetFrameSequence(0:MAX_FRAMES-1);  % Set to display the bitpacked holograms in a sequence
+plm.StartSequence(MAX_FRAMES);  % Display MAX_FRAMES frames in a sequence following the sequence order
 
 % When you're done:
 plm.Cleanup();
